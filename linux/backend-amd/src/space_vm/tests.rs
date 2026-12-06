@@ -1,4 +1,5 @@
 use super::*;
+use crate::video_ib::Copied;
 
 const BUFFER: GemHandle = GemHandle(7);
 const HERE: GemHandle = GemHandle(3);
