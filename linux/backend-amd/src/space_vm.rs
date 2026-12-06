@@ -18,12 +18,14 @@ use crate::reset::{self, ContextCalls, Contexts};
 use crate::run_wait::{self, Patience, Waited};
 use crate::share::{RunTimes, Share};
 use crate::submit::{self, Context, Ib, Syncobj};
+use crate::udmabuf::Udmabuf;
 use crate::video_ib::{self, Copied, VideoIb};
 use crate::video_runs::{Retired, VideoRuns};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use guesthouse_backend::{FilePages, FileRange};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -92,9 +94,19 @@ impl Books {
         Some(Unmapping { handle, address, length, last_use })
     }
 
-    /// The handles here of every buffer taken in.
+    /// The handles here of every buffer taken in, each once: several buffers may share one when
+    /// they are packed into one dma-buf here.
     pub fn handles(&self) -> Vec<GemHandle> {
-        self.taken_in.values().map(|&(handle, _)| handle).collect()
+        let mut handles: Vec<GemHandle> = self.taken_in.values().map(|&(handle, _)| handle).collect();
+        handles.sort_unstable_by_key(|handle| handle.0);
+        handles.dedup();
+        handles
+    }
+
+    /// Every mapping of `buffer` here, with its place in the buffer and its length.
+    pub fn placed_of(&self, buffer: GemHandle) -> Vec<(u64, u64, u64)> {
+        let of_buffer = self.mappings.iter().filter(|(_, placed)| placed.buffer == buffer);
+        of_buffer.map(|(&address, placed)| (address, placed.offset, placed.length)).collect()
     }
 
     /// Every mapping of `buffer` here.
@@ -149,6 +161,19 @@ pub enum Origin {
     /// Host pages at this address, of this size. A space adopts them again by the address, or takes
     /// them in as it does memory made on the card when the first open has them as a dma-buf.
     HostPages { address: u64, size: u64, as_dma_buf: bool },
+    /// Made always valid on one space's own open, never on the first. The buffer's key
+    /// is [`always_valid_key`] of its handle there; it is mapped only in that space and never named
+    /// on a submission's list.
+    AlwaysValid,
+}
+
+/// The bit that keeps an always-valid buffer's key apart from handles on the first open,
+/// which the kernel numbers from one up.
+const ALWAYS_VALID_BIT: u32 = 1 << 31;
+
+/// The key an always-valid buffer is known by, from its handle on its space's open.
+pub fn always_valid_key(handle: GemHandle) -> GemHandle {
+    GemHandle(handle.0 | ALWAYS_VALID_BIT)
 }
 
 /// One space's open of the render node, and what it holds.
@@ -193,7 +218,34 @@ pub struct SpaceVm {
     clock_khz: u32,
     /// The kernel's list of the buffers a run here may touch, made when they change.
     lists: BufferList,
+    /// Handles here of buffers made always valid on this open, which no list names.
+    own_handles: HashSet<GemHandle>,
+    /// How each mapping of such a buffer was made, by address, to make it again elsewhere.
+    own_flags: HashMap<u64, MapFlags>,
+    /// How every other mapping was made, by address, to move it onto a pack.
+    mapping_flags: HashMap<u64, MapFlags>,
+    /// Guest-page buffers taken in through a dma-buf of their own for this space, by their
+    /// handle on the first open, that aren't packed yet.
+    loose: HashSet<GemHandle>,
+    /// Packed guest-page buffers, by their handle on the first open: where each starts in
+    /// its pack.
+    packed: HashMap<GemHandle, u64>,
+    /// The packs, by their handle here: one dma-buf of many guest-page buffers' pages, and
+    /// how many mappings use it.
+    packs: HashMap<GemHandle, u32>,
+    /// The loose and pack counts after the last packing, so a packing that left some
+    /// behind isn't tried again at every run.
+    pack_floor: (usize, usize),
+    /// Whether packing failed here, after which it isn't tried again.
+    pack_failed: bool,
 }
+
+/// How many loose guest-page buffers start a packing.
+const PACK_LOOSE_MIN: usize = 8;
+/// How many packs more than after the last packing start a merge of them all.
+const PACKS_MAX: usize = 6;
+/// udmabuf's default `list_limit`: the most ranges one of its dma-bufs may have.
+const UDMABUF_RANGES_MAX: usize = 1024;
 
 /// How many retired runs keep what the kernel signalled for them until they are looked at, newest
 /// first. The backend looks at them every few milliseconds while the guest waits on work.
@@ -293,7 +345,47 @@ impl SpaceVm {
             finished: Vec::new(),
             clock_khz: device.info().counter_freq_khz,
             lists: BufferList::default(),
+            own_handles: HashSet::new(),
+            own_flags: HashMap::new(),
+            mapping_flags: HashMap::new(),
+            loose: HashSet::new(),
+            packed: HashMap::new(),
+            packs: HashMap::new(),
+            pack_floor: (0, 0),
+            pack_failed: false,
         })
+    }
+
+    /// This space's own open, where an always-valid buffer for it is made.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Notes a buffer made always valid on this open, by its handle here.
+    pub fn adopt_own(&mut self, handle: GemHandle) {
+        self.own_handles.insert(handle);
+    }
+
+    /// Every mapping here of the always-valid buffer `key`: address, place, length and
+    /// how it was mapped.
+    pub fn own_mappings(&self, key: GemHandle) -> Vec<(u64, u64, u64, MapFlags)> {
+        let placed = self.books.placed_of(key).into_iter();
+        placed
+            .filter_map(|(address, offset, length)| {
+                self.own_flags.get(&address).map(|&flags| (address, offset, length, flags))
+            })
+            .collect()
+    }
+
+    /// Takes back every mapping of the always-valid buffer `key` and lets it go.
+    pub fn close_own(&mut self, key: GemHandle) {
+        for address in self.forget(key) {
+            log::debug!("unmapped {address:#x} of an always-valid buffer");
+        }
+        let handle = GemHandle(key.0 & !ALWAYS_VALID_BIT);
+        if self.own_handles.remove(&handle) {
+            memory::close(&self.file, handle);
+        }
     }
 
     /// The buffer behind an address here, by its handle on the first open, and the offset into it.
@@ -333,6 +425,7 @@ impl SpaceVm {
     /// they share one list and a guest that mixes them doesn't remake it at each switch.
     fn named_buffers(&self) -> Vec<GemHandle> {
         let mut buffers = self.books.handles();
+        buffers.retain(|handle| !self.own_handles.contains(handle));
         buffers.extend(self.fence_ibs.as_ref().map(FenceIbs::handle));
         buffers.extend(self.video_ib.as_ref().map(VideoIb::handle));
         buffers
@@ -810,6 +903,9 @@ impl SpaceVm {
         flags: MapFlags,
     ) -> io::Result<()> {
         let fresh = self.books.handle_of(buffer).is_none();
+        // Guest pages, taken in through a dma-buf of their own or the first open's, may be packed.
+        let took_own =
+            fresh && (own.is_some() || matches!(origin, Origin::HostPages { as_dma_buf: true, .. }));
         let handle = match (self.books.handle_of(buffer), origin) {
             (Some(handle), _) => handle,
             (None, _) if let Some(own) = &own => {
@@ -824,15 +920,31 @@ impl SpaceVm {
                 memory::adopt_userptr(&self.file, address, size, false)
                     .map_err(|error| step("adopting the pages", error))?
             }
+            (None, Origin::AlwaysValid) => GemHandle(buffer.0 & !ALWAYS_VALID_BIT),
         };
-        if let Err(error) = memory::map(&self.file, handle, address, offset, length, flags) {
-            if fresh {
+        let always_valid = origin == Origin::AlwaysValid;
+        // A packed buffer starts somewhere in its pack.
+        let base = self.packed.get(&buffer).copied().unwrap_or(0);
+        if let Err(error) = memory::map(&self.file, handle, address, base + offset, length, flags) {
+            if fresh && !always_valid {
                 memory::close(&self.file, handle);
             }
             return Err(error);
         }
         self.books.add(buffer, handle, address, offset, length);
-        self.lists.mark_stale();
+        if always_valid {
+            // Valid in this VM for as long as it lives, so the list stays as it was.
+            self.own_flags.insert(address, flags);
+        } else {
+            self.lists.mark_stale();
+            self.mapping_flags.insert(address, flags);
+            if let Some(users) = self.packs.get_mut(&handle) {
+                *users += 1;
+            }
+            if took_own {
+                self.loose.insert(buffer);
+            }
+        }
         Ok(())
     }
 
@@ -843,11 +955,29 @@ impl SpaceVm {
 
     /// Takes back the mapping at `address`, if there is one.
     pub fn unmap(&mut self, address: u64) -> io::Result<()> {
+        let buffer = self.books.mappings.get(&address).map(|placed| placed.buffer);
         let Some(unmapping) = self.books.remove(address) else {
             return Ok(());
         };
+        if self.own_handles.contains(&unmapping.handle) {
+            // An always-valid buffer is let go with its memory, not with its last mapping.
+            self.own_flags.remove(&address);
+            return memory::unmap(&self.file, unmapping.handle, unmapping.address, unmapping.length);
+        }
+        self.mapping_flags.remove(&address);
         self.lists.mark_stale();
         let result = memory::unmap(&self.file, unmapping.handle, unmapping.address, unmapping.length);
+        if unmapping.last_use
+            && let Some(buffer) = buffer
+        {
+            self.loose.remove(&buffer);
+            self.packed.remove(&buffer);
+        }
+        if self.packs.contains_key(&unmapping.handle) {
+            // A pack is let go with the last mapping of any buffer in it.
+            self.release_pack_uses(unmapping.handle, 1);
+            return result;
+        }
         if unmapping.last_use {
             // The cached list holds a reference on this buffer, so closing the handle alone would
             // keep its memory until the next submission remakes the list.
@@ -855,6 +985,183 @@ impl SpaceVm {
             memory::close(&self.file, unmapping.handle);
         }
         result
+    }
+
+    /// Packs the guest-page buffers taken in here, each a dma-buf of its own, into as few
+    /// dma-bufs of the same pages as udmabuf allows, and moves their mappings onto them, so the list
+    /// every submission names holds a few buffers in their place. `pages` has each such buffer's
+    /// pages, by its handle on the first open.
+    ///
+    /// It waits for nothing: it is done only while nothing from here is on the card, and tried again
+    /// at a later run otherwise. A new pack isn't on the card until a submission lists it, so a run
+    /// already there could find its pages gone; the next submission lists it, and amdgpu puts it in
+    /// place and writes its pages into the tables before that run starts.
+    pub fn maybe_pack(
+        &mut self,
+        udmabuf: &mut Udmabuf,
+        pages: &HashMap<GemHandle, (FileKey, Vec<FileRange>)>,
+        files: &HashMap<FileKey, OwnedFd>,
+    ) {
+        if self.pack_failed {
+            return;
+        }
+        self.pack_floor = (self.pack_floor.0.min(self.loose.len()), self.pack_floor.1.min(self.packs.len()));
+        let merge = self.packs.len() > self.pack_floor.1 + PACKS_MAX;
+        if self.loose.len() < self.pack_floor.0 + PACK_LOOSE_MIN && !merge {
+            return;
+        }
+        if self.oldest_on_card().is_some() {
+            return;
+        }
+        let started = Instant::now();
+        let mut chosen: Vec<GemHandle> = self.loose.iter().copied().collect();
+        if merge {
+            chosen.extend(self.packed.keys().copied());
+        }
+        chosen.sort_unstable_by_key(|handle| handle.0);
+        // One dma-buf is of one file: the guest's memory.
+        let Some((key, first)) = chosen
+            .iter()
+            .find_map(|buffer| pages.get(buffer).and_then(|(key, _)| files.get(key).map(|fd| (*key, fd))))
+        else {
+            self.pack_floor = (self.loose.len(), self.packs.len());
+            return;
+        };
+        chosen.retain(|buffer| {
+            pages.get(buffer).is_some_and(|(of, ranges)| *of == key && ranges.len() <= UDMABUF_RANGES_MAX)
+        });
+        let mut chunks: Vec<Vec<GemHandle>> = Vec::new();
+        let mut current = Vec::new();
+        let mut ranges = 0;
+        for buffer in chosen {
+            let count = pages[&buffer].1.len();
+            if ranges + count > UDMABUF_RANGES_MAX && !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+                ranges = 0;
+            }
+            current.push(buffer);
+            ranges += count;
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+        let (mut moved, mut made, mut bytes) = (0, 0, 0u64);
+        for chunk in chunks {
+            if chunk.len() < 2 && !merge {
+                continue;
+            }
+            match self.pack(udmabuf, first.as_fd(), &chunk, pages) {
+                Ok((count, size)) => {
+                    moved += count;
+                    made += 1;
+                    bytes += size;
+                }
+                Err(error) => {
+                    log::warn!("packing guest pages failed, and isn't tried again in this space: {error}");
+                    self.pack_failed = true;
+                    break;
+                }
+            }
+        }
+        self.pack_floor = (self.loose.len(), self.packs.len());
+        log::debug!(
+            "packed {moved} guest-page buffers ({} MiB) into {made} dma-bufs{} in {:.1} ms; now {} packs of {} buffers, {} loose",
+            bytes >> 20,
+            if merge { ", merging the packs" } else { "" },
+            started.elapsed().as_secs_f64() * 1e3,
+            self.packs.len(),
+            self.packed.len(),
+            self.loose.len()
+        );
+    }
+
+    /// Makes one pack of `chunk`'s pages from `file` and moves every mapping of them onto
+    /// it. Returns how many buffers moved and the pack's size. A buffer whose mappings can't all move
+    /// is put back as it was.
+    fn pack(
+        &mut self,
+        udmabuf: &mut Udmabuf,
+        file: BorrowedFd<'_>,
+        chunk: &[GemHandle],
+        pages: &HashMap<GemHandle, (FileKey, Vec<FileRange>)>,
+    ) -> io::Result<(usize, u64)> {
+        let mut ranges: Vec<FileRange> = Vec::new();
+        let mut bases = Vec::with_capacity(chunk.len());
+        let mut size = 0;
+        for buffer in chunk {
+            bases.push(size);
+            for range in &pages[buffer].1 {
+                ranges.push(*range);
+                size += range.length;
+            }
+        }
+        let shared = udmabuf
+            .wrap(&FilePages { file, ranges })
+            .ok_or_else(|| io::Error::other("udmabuf refused the pack"))?;
+        let pack = memory::import(&self.file, &shared).map_err(|error| step("taking the pack in", error))?;
+        self.packs.insert(pack, 0);
+        let mut moved = 0;
+        for (&buffer, base) in chunk.iter().zip(bases) {
+            let Some(&(old, uses)) = self.books.taken_in.get(&buffer) else {
+                continue;
+            };
+            let placed = self.books.placed_of(buffer);
+            let old_base = self.packed.get(&buffer).copied().unwrap_or(0);
+            let mut done = Vec::new();
+            let mut failed = None;
+            for &(address, offset, length) in &placed {
+                let Some(&flags) = self.mapping_flags.get(&address) else {
+                    failed = Some(io::Error::other(format!("no flags were kept for {address:#x}")));
+                    break;
+                };
+                match memory::replace(&self.file, pack, address, base + offset, length, flags) {
+                    Ok(()) => done.push((address, offset, length, flags)),
+                    Err(error) => {
+                        failed = Some(error);
+                        break;
+                    }
+                }
+            }
+            if let Some(error) = failed {
+                for (address, offset, length, flags) in done {
+                    let _ = memory::replace(&self.file, old, address, old_base + offset, length, flags);
+                }
+                log::warn!("a guest-page buffer stays out of its pack: {error}");
+                continue;
+            }
+            self.books.taken_in.insert(buffer, (pack, uses));
+            *self.packs.get_mut(&pack).expect("the pack was just noted") += uses;
+            self.loose.remove(&buffer);
+            self.packed.insert(buffer, base);
+            if self.packs.contains_key(&old) {
+                self.release_pack_uses(old, uses);
+            } else {
+                // The cached list holds a reference on the old buffer.
+                self.lists.close(&self.file, old);
+                memory::close(&self.file, old);
+            }
+            moved += 1;
+        }
+        if self.packs.get(&pack) == Some(&0) {
+            self.packs.remove(&pack);
+            memory::close(&self.file, pack);
+        }
+        self.lists.mark_stale();
+        Ok((moved, size))
+    }
+
+    /// Notes that `uses` mappings of the pack `handle` are gone, and lets it go after the
+    /// last.
+    fn release_pack_uses(&mut self, handle: GemHandle, uses: u32) {
+        let Some(users) = self.packs.get_mut(&handle) else {
+            return;
+        };
+        *users = users.saturating_sub(uses);
+        if *users == 0 {
+            self.packs.remove(&handle);
+            self.lists.close(&self.file, handle);
+            memory::close(&self.file, handle);
+        }
     }
 
     /// Takes back every mapping of `buffer`, as before it is freed. Returns where they were.
@@ -867,6 +1174,16 @@ impl SpaceVm {
         }
         addresses
     }
+}
+
+/// A file by its device and inode.
+pub type FileKey = (u64, u64);
+
+/// Which file a descriptor is open on.
+pub fn file_identity(fd: BorrowedFd<'_>) -> Option<FileKey> {
+    // SAFETY: fstat fills the zeroed struct for a descriptor that is open for the borrow.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } == 0).then_some((stat.st_dev, stat.st_ino))
 }
 
 impl ContextCalls for File {

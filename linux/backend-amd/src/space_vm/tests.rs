@@ -34,6 +34,14 @@ fn space_without_a_card() -> SpaceVm {
         finished: Vec::new(),
         clock_khz: 100_000,
         lists: BufferList::default(),
+        own_handles: Default::default(),
+        own_flags: Default::default(),
+        mapping_flags: Default::default(),
+        loose: Default::default(),
+        packed: Default::default(),
+        packs: Default::default(),
+        pack_floor: (0, 0),
+        pack_failed: false,
     }
 }
 
