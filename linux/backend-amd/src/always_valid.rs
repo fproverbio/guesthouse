@@ -24,7 +24,9 @@ impl AmdBackend {
         kind: MemoryKind,
         space: SpaceId,
     ) -> Result<(MemoryId, u64), BackendError> {
-        if !self.always_valid || !self.spaces.contains_key(&space) {
+        // A buffer made here must be able to move to the first open later, which only the DMA
+        // engine does, so without it memory is made as before.
+        if !self.always_valid || self.dma_form().is_none() || !self.spaces.contains_key(&space) {
             return self.allocate_video_memory(size, kind);
         }
         let buffer = protocol::tiling::host_buffer(kind.0, self.device.info().details.gfx_version);
@@ -97,13 +99,14 @@ impl AmdBackend {
             memory::close(&self.device, plain);
             return Err(format!("moving an always-valid buffer ({why}): {reason}"));
         }
-        let vm = &mut self.spaces.get_mut(&made.space).ok_or("the buffer's space has closed")?.vm;
-        for (address, offset, length, flags) in vm.own_mappings(key) {
-            vm.unmap(address).map_err(|error| format!("GEM_VA unmap: {error}"))?;
-            vm.map(&self.device, plain, Origin::Made, None, address, offset, length, flags)
-                .map_err(|error| format!("GEM_VA map: {error}"))?;
+        let Some(space) = self.spaces.get_mut(&made.space) else {
+            memory::close(&self.device, plain);
+            return Err("the buffer's space has closed".into());
+        };
+        if let Err(error) = space.vm.move_own_to(&self.device, key, plain) {
+            memory::close(&self.device, plain);
+            return Err(format!("moving an always-valid buffer's mappings ({why}): {error}"));
         }
-        vm.close_own(key);
         self.memory.insert(id, to);
         self.always_valid_buffers.remove(&id);
         log::debug!(

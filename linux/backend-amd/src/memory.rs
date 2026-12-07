@@ -29,6 +29,8 @@ const USERPTR_REGISTER: u32 = 1 << 3;
 // GEM_VA operations and page flags.
 const VA_OP_MAP: u32 = 1;
 const VA_OP_UNMAP: u32 = 2;
+/// Maps over whatever is mapped in the range, in one step.
+const VA_OP_REPLACE: u32 = 4;
 pub const VM_PAGE_READABLE: u32 = 1 << 1;
 pub const VM_PAGE_WRITEABLE: u32 = 1 << 2;
 pub const VM_PAGE_EXECUTABLE: u32 = 1 << 3;
@@ -209,6 +211,19 @@ pub fn map(
     flags: MapFlags,
 ) -> io::Result<()> {
     gem_va(file, handle, VA_OP_MAP, address, offset, size, flags.bits())
+}
+
+/// Maps a buffer over the range at `address`, taking whatever was mapped there out in the same
+/// call.
+pub fn replace(
+    file: &impl AsRawFd,
+    handle: GemHandle,
+    address: u64,
+    offset: u64,
+    size: u64,
+    flags: MapFlags,
+) -> io::Result<()> {
+    gem_va(file, handle, VA_OP_REPLACE, address, offset, size, flags.bits())
 }
 
 /// Takes a buffer's GPU address back.
