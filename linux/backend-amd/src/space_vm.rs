@@ -20,7 +20,7 @@ use crate::share::{RunTimes, Share};
 use crate::submit::{self, Context, Ib, Syncobj};
 use crate::video_ib::{self, Copied, VideoIb};
 use crate::video_runs::{Retired, VideoRuns};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
 use std::os::fd::{OwnedFd, RawFd};
@@ -97,6 +97,12 @@ impl Books {
         self.taken_in.values().map(|&(handle, _)| handle).collect()
     }
 
+    /// Every mapping of `buffer` here, with its place in the buffer and its length.
+    pub fn placed_of(&self, buffer: GemHandle) -> Vec<(u64, u64, u64)> {
+        let of_buffer = self.mappings.iter().filter(|(_, placed)| placed.buffer == buffer);
+        of_buffer.map(|(&address, placed)| (address, placed.offset, placed.length)).collect()
+    }
+
     /// Every mapping of `buffer` here.
     pub fn addresses_of(&self, buffer: GemHandle) -> Vec<u64> {
         let of_buffer = self.mappings.iter().filter(|(_, placed)| placed.buffer == buffer);
@@ -149,6 +155,19 @@ pub enum Origin {
     /// Host pages at this address, of this size. A space adopts them again by the address, or takes
     /// them in as it does memory made on the card when the first open has them as a dma-buf.
     HostPages { address: u64, size: u64, as_dma_buf: bool },
+    /// Made always valid on one space's own open, never on the first. The buffer's key
+    /// is [`always_valid_key`] of its handle there; it is mapped only in that space and never named
+    /// on a submission's list.
+    AlwaysValid,
+}
+
+/// The bit that keeps an always-valid buffer's key apart from handles on the first open,
+/// which the kernel numbers from one up.
+const ALWAYS_VALID_BIT: u32 = 1 << 31;
+
+/// The key an always-valid buffer is known by, from its handle on its space's open.
+pub fn always_valid_key(handle: GemHandle) -> GemHandle {
+    GemHandle(handle.0 | ALWAYS_VALID_BIT)
 }
 
 /// One space's open of the render node, and what it holds.
@@ -193,6 +212,10 @@ pub struct SpaceVm {
     clock_khz: u32,
     /// The kernel's list of the buffers a run here may touch, made when they change.
     lists: BufferList,
+    /// Handles here of buffers made always valid on this open, which no list names.
+    own_handles: HashSet<GemHandle>,
+    /// How each mapping of such a buffer was made, by address, to make it again elsewhere.
+    own_flags: HashMap<u64, MapFlags>,
 }
 
 /// How many retired runs keep what the kernel signalled for them until they are looked at, newest
@@ -293,7 +316,41 @@ impl SpaceVm {
             finished: Vec::new(),
             clock_khz: device.info().counter_freq_khz,
             lists: BufferList::default(),
+            own_handles: HashSet::new(),
+            own_flags: HashMap::new(),
         })
+    }
+
+    /// This space's own open, where an always-valid buffer for it is made.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Notes a buffer made always valid on this open, by its handle here.
+    pub fn adopt_own(&mut self, handle: GemHandle) {
+        self.own_handles.insert(handle);
+    }
+
+    /// Every mapping here of the always-valid buffer `key`: address, place, length and
+    /// how it was mapped.
+    pub fn own_mappings(&self, key: GemHandle) -> Vec<(u64, u64, u64, MapFlags)> {
+        let placed = self.books.placed_of(key).into_iter();
+        placed
+            .filter_map(|(address, offset, length)| {
+                self.own_flags.get(&address).map(|&flags| (address, offset, length, flags))
+            })
+            .collect()
+    }
+
+    /// Takes back every mapping of the always-valid buffer `key` and lets it go.
+    pub fn close_own(&mut self, key: GemHandle) {
+        for address in self.forget(key) {
+            log::debug!("unmapped {address:#x} of an always-valid buffer");
+        }
+        let handle = GemHandle(key.0 & !ALWAYS_VALID_BIT);
+        if self.own_handles.remove(&handle) {
+            memory::close(&self.file, handle);
+        }
     }
 
     /// The buffer behind an address here, by its handle on the first open, and the offset into it.
@@ -333,6 +390,7 @@ impl SpaceVm {
     /// they share one list and a guest that mixes them doesn't remake it at each switch.
     fn named_buffers(&self) -> Vec<GemHandle> {
         let mut buffers = self.books.handles();
+        buffers.retain(|handle| !self.own_handles.contains(handle));
         buffers.extend(self.fence_ibs.as_ref().map(FenceIbs::handle));
         buffers.extend(self.video_ib.as_ref().map(VideoIb::handle));
         buffers
@@ -824,15 +882,22 @@ impl SpaceVm {
                 memory::adopt_userptr(&self.file, address, size, false)
                     .map_err(|error| step("adopting the pages", error))?
             }
+            (None, Origin::AlwaysValid) => GemHandle(buffer.0 & !ALWAYS_VALID_BIT),
         };
+        let always_valid = origin == Origin::AlwaysValid;
         if let Err(error) = memory::map(&self.file, handle, address, offset, length, flags) {
-            if fresh {
+            if fresh && !always_valid {
                 memory::close(&self.file, handle);
             }
             return Err(error);
         }
         self.books.add(buffer, handle, address, offset, length);
-        self.lists.mark_stale();
+        if always_valid {
+            // Valid in this VM for as long as it lives, so the list stays as it was.
+            self.own_flags.insert(address, flags);
+        } else {
+            self.lists.mark_stale();
+        }
         Ok(())
     }
 
@@ -846,6 +911,11 @@ impl SpaceVm {
         let Some(unmapping) = self.books.remove(address) else {
             return Ok(());
         };
+        if self.own_handles.contains(&unmapping.handle) {
+            // An always-valid buffer is let go with its memory, not with its last mapping.
+            self.own_flags.remove(&address);
+            return memory::unmap(&self.file, unmapping.handle, unmapping.address, unmapping.length);
+        }
         self.lists.mark_stale();
         let result = memory::unmap(&self.file, unmapping.handle, unmapping.address, unmapping.length);
         if unmapping.last_use {

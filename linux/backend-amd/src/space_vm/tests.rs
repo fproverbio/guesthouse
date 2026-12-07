@@ -34,6 +34,8 @@ fn space_without_a_card() -> SpaceVm {
         finished: Vec::new(),
         clock_khz: 100_000,
         lists: BufferList::default(),
+        own_handles: Default::default(),
+        own_flags: Default::default(),
     }
 }
 
