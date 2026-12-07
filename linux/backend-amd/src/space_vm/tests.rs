@@ -14,7 +14,7 @@ fn a_fence_no_run_here_writes_has_nothing_to_wait_on() {
     assert!(space.sync_files_reaching(0x1000, 1).unwrap().is_none());
 }
 
-fn space_without_a_card() -> SpaceVm {
+pub(super) fn space_without_a_card() -> SpaceVm {
     SpaceVm {
         file: File::open("/dev/null").unwrap(),
         books: Books::default(),

@@ -58,17 +58,23 @@ impl SpaceVm {
                 memory::close(&self.file, taken);
                 return Err(step("moving a mapping", error));
             }
-            for &(address, offset, length, _) in &mappings {
-                self.books.remove(address);
-                self.own_flags.remove(&address);
-                self.books.add(plain, taken, address, offset, length);
-            }
-            self.lists.mark_stale();
+            self.note_moved(plain, taken, &mappings);
         }
         if self.own_handles.remove(&own) {
             memory::close(&self.file, own);
         }
         Ok(())
+    }
+
+    /// Notes that `mappings`, of an always-valid buffer, are now of `plain`, a buffer on the first
+    /// open taken in here as `taken`. The next submission lists it.
+    fn note_moved(&mut self, plain: GemHandle, taken: GemHandle, mappings: &[OwnMapping]) {
+        for &(address, offset, length, _) in mappings {
+            self.books.remove(address);
+            self.own_flags.remove(&address);
+            self.books.add(plain, taken, address, offset, length);
+        }
+        self.lists.mark_stale();
     }
 }
 
@@ -92,3 +98,6 @@ pub(super) fn replace_all(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
